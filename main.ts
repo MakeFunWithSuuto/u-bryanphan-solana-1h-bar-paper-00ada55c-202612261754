@@ -3,10 +3,12 @@
 // The final window is an unseen 72 hours that starts cold, and a prize needs a Net PnL above
 // buy-and-hold. Replayed on 500 days of real hourly prices, market direction was close to
 // unpredictable from hourly bars, so waiting for a trend to confirm mostly bought late. This bot
-// therefore owns the four high-beta names from the first bar and only acts on two events:
+// therefore owns the four high-beta names from the first bar and only acts on three events:
 //
 //   slide    the basket index loses SLIDE in SLIDE_BARS while still near its high: step to cash.
 //   washout  the index sits WASHOUT under its recent high: own the basket, sell the bounce.
+//   bank     the account's gain passes a line falling from BANK_START to BANK_END over the 72 hours:
+//            sell everything and stay in cash, because a good lead is worth more kept than ridden.
 //
 // Everything is causal and deterministic: decisions read the bars received so far and nothing else.
 
@@ -25,6 +27,9 @@ const TRAIL_ARM = 0.02;
 const TRAIL = 0.012;
 const WASHOUT_STOP = 0.06;
 const WASHOUT_BARS = 36;
+const BANK_START = 0.08;
+const BANK_END = 0.02;
+const WINDOW_BARS = 72; // the final window's length; a longer window keeps BANK_END
 
 const WEIGHT_BPS = 2490n; // per name, just under the 25% cap
 const MAX_SLIPPAGE_BPS = 1000;
@@ -32,7 +37,7 @@ const MIN_TRADES = 8;
 const TOP_UP_FROM = 24;
 const TOP_UP_UNITS = 5_000_000n; // 5 USDC
 
-type Mode = 'ride' | 'washout' | 'cash';
+type Mode = 'ride' | 'washout' | 'cash' | 'banked';
 
 const index: number[] = [];
 let mode: Mode = 'ride';
@@ -52,7 +57,14 @@ function change(bars: number): number {
   return index[last]! - index[Math.max(0, last - bars)]!;
 }
 
-function nextMode(bar: number): Mode {
+function leadIsBankable(state: BarsState, bar: number): boolean {
+  const gain = Number(state.equity) / Number(state.hello.capital.quote_units) - 1;
+  const elapsed = Math.min(1, bar / (WINDOW_BARS - 1));
+  return gain > BANK_START + (BANK_END - BANK_START) * elapsed;
+}
+
+function nextMode(state: BarsState, bar: number): Mode {
+  if (mode === 'banked' || leadIsBankable(state, bar)) return 'banked';
   const now = index[index.length - 1]!;
   let next = mode;
   if (mode === 'ride' && change(SLIDE_BARS) < -SLIDE) next = 'cash';
@@ -102,8 +114,8 @@ await runBars({
     for (const fill of batch.fills) if (fill.status === 'filled') trades++;
     index.push(indexLevel(state));
     if (state.warmingUp) return [];
-    mode = nextMode(batch.seq);
-    const orders = mode === 'cash' ? sellAll(state) : buyBasket(state);
+    mode = nextMode(state, batch.seq - state.warmupBars);
+    const orders = mode === 'cash' || mode === 'banked' ? sellAll(state) : buyBasket(state);
     if (orders.length === 0 && trades < MIN_TRADES && batch.seq >= TOP_UP_FROM) return topUpTrades(state);
     return orders;
   },
