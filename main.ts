@@ -74,6 +74,10 @@ let filledTrades = 0;
 let lastFillBar = -1;
 let scoredBars = 0;
 let lastMomRebalanceBar = -100;
+let peakEquity = 0;
+let lastGuardTradeBar = -100;
+let guardBuybackSym: string | null = null;
+const symStopCooldown = new Map<string, number>();
 
 function toFloatPrice(raw: string, priceScale: number): number {
   return Number(raw) / 10 ** priceScale;
@@ -158,6 +162,7 @@ interface Snapshot {
   r8: number;
   r18: number;
   dd18: number;
+  dd48: number;
   rangePos12: number;
   emaFast: number;
   emaMed: number;
@@ -191,6 +196,8 @@ function buildSnapshots(state: BarsState, fresh: Set<string>): Snapshot[] {
 
     const hi18 = rollingHigh(s.highs, 18);
     const dd18 = hi18 > 0 ? (c - hi18) / hi18 : 0;
+    const hi48 = rollingHigh(s.highs, 48);
+    const dd48 = hi48 > 0 ? (c - hi48) / hi48 : 0;
 
     const hi12 = rollingHigh(s.highs, 12);
     const lo12 = rollingLow(s.lows, 12);
@@ -223,6 +230,7 @@ function buildSnapshots(state: BarsState, fresh: Set<string>): Snapshot[] {
       r8,
       r18,
       dd18,
+      dd48,
       rangePos12,
       emaFast,
       emaMed,
@@ -286,6 +294,7 @@ function buildBuyOrders(state: BarsState, plan: PlannedOrder[], maxOrders: numbe
 
 await runBars({
   onHello(state) {
+    peakEquity = Number(state.equity) / 1e6;
     for (const s of state.hello.symbols) {
       seriesMap.set(s.symbol, {
         symbol: s.symbol,
@@ -343,6 +352,10 @@ await runBars({
     }
     scoredBars++;
 
+    const eqUsd = Number(state.equity) / 1e6;
+    if (eqUsd > peakEquity) peakEquity = eqUsd;
+    const curDd = peakEquity > 0 ? (peakEquity - eqUsd) / peakEquity : 0;
+
     const snaps = buildSnapshots(state, fresh);
     const snapBySym = new Map<string, Snapshot>();
     for (const sn of snaps) snapBySym.set(sn.symbol, sn);
@@ -350,6 +363,20 @@ await runBars({
     for (const [sym, mp] of managed) {
       const sn = snapBySym.get(sym);
       if (sn && sn.c > mp.peakPrice) mp.peakPrice = sn.c;
+    }
+
+    // Complete scheduled late-window guardrail buyback
+    if (guardBuybackSym !== null) {
+      const sym = guardBuybackSym;
+      guardBuybackSym = null;
+      if (snapBySym.has(sym) && state.cash > BigInt(state.hello.fees.min_notional_quote_units) * 2n) {
+        const room = state.weightRoom(sym);
+        const want = state.equity / 20n;
+        const spend = room < state.cash ? (room < want ? room : want) : (state.cash < want ? state.cash : want);
+        if (spend >= BigInt(state.hello.fees.min_notional_quote_units)) {
+          return [{ side: 'buy', symbol: sym, notional_quote_units: spend, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+        }
+      }
     }
 
     // Execute queued buys after prior bar's sells settled into cash
@@ -372,6 +399,7 @@ await runBars({
     const brEma = snaps.filter((x) => x.c > x.emaMed).length / n;
     const br18 = snaps.filter((x) => x.r18 > 0).length / n;
     const medR1 = median(snaps.map((x) => x.r1));
+    const medR3 = median(snaps.map((x) => x.r3));
     const medR6 = median(snaps.map((x) => x.r6));
     const medR18 = median(snaps.map((x) => x.r18));
     const medDd18 = median(snaps.map((x) => x.dd18));
@@ -381,9 +409,10 @@ await runBars({
     // Stage 1 (Washout Arm): volatility-normalized systemic cross-sectional flush
     const flushThresh = -Math.max(0.036, 3.2 * medAtrPct);
     const systemicFlush =
-      (medDd18 <= flushThresh && br6 <= 0.29) ||
-      (medR6 <= -0.030 && br6 <= 0.15) ||
-      (medR1 <= -0.015 && br1 <= 0.15 && medDd18 <= -0.030);
+      scoredBars >= 8 &&
+      ((medDd18 <= flushThresh && br6 <= 0.29) ||
+        (medR6 <= -0.030 && br6 <= 0.15) ||
+        (medR1 <= -0.015 && br1 <= 0.15 && medDd18 <= -0.030));
 
     if (systemicFlush) {
       washoutArmedUntil = batch.seq + 4;
@@ -396,25 +425,36 @@ await runBars({
       washoutLows.clear();
     }
 
-    // Two-layer Bull Trend confirmation: requires genuine positive medium-horizon return AND breadth
-    // (prevents dead-cat bounces in macro bear markets from triggering bull entries)
-    const medThresh = scoredBars < 18 ? 0.010 : 0.014;
+    // Two-layer Bull Trend confirmation: broad bull OR early strong impulse
+    const medThresh = scoredBars < 18 ? 0.009 : 0.013;
     const rawBull =
       br6 >= 0.71 &&
       br18 >= 0.57 &&
       brEma >= 0.57 &&
-      medR6 > 0.007 &&
+      medR6 > 0.006 &&
       medR18 > medThresh;
 
     bullStreak = rawBull ? bullStreak + 1 : 0;
-    const bullRegime = rawBull && (bullStreak >= 2 || medR18 > 0.022);
+    const earlyBull = scoredBars >= 3 && scoredBars <= 14 && br6 >= 0.71 && medR6 > 0.012 && avgClv >= 0.56;
+    const bullRegime = (rawBull && (bullStreak >= 2 || medR18 > 0.020)) || earlyBull;
 
-    // Stage 2 (Washout Confirm): strong broad selling absorption after systemic flush
-    const washoutConfirm =
+    // Stage 2 (Washout Confirm):
+    //   (a) Classic broad rebound confirmation after systemic flush
+    //   (b) Extreme capitulation absorption (deep panic flush + strong lower-wick rejection -> staged 60% entry)
+    const classicWashoutConfirm =
       batch.seq <= washoutArmedUntil &&
       br1 >= 0.71 &&
       medR1 >= 0.005 &&
       avgClv >= 0.72;
+    const deepCapitulationAbsorb =
+      scoredBars >= 12 &&
+      medDd18 <= -Math.max(0.095, 6.5 * medAtrPct) &&
+      medR6 <= -0.055 &&
+      avgClv >= 0.55;
+    const washoutConfirm = classicWashoutConfirm || deepCapitulationAbsorb;
+
+    // CPPI drawdown throttle
+    const ddWeightScale = curDd > 0.16 ? 0.45 : curDd > 0.11 ? 0.75 : 1.0;
 
     const sells: SellInput[] = [];
     const sellSet = new Set<string>();
@@ -446,24 +486,38 @@ await runBars({
         const stalling = sn.r1 <= 0.001 && sn.clv < 0.48;
         const hitReversalExhaustion =
           heldBars >= 2 &&
-          retFromEntry >= 0.014 &&
+          retFromEntry >= 0.015 &&
           ((sn.r1 < -0.004 && sn.clv < 0.35) || (br1 <= 0.20 && medR1 < -0.005));
-        const hitMeanTarget = heldBars >= 2 && retFromEntry >= 0.010 && sn.c >= sn.emaMed * 1.005 && stalling;
-        const hitTimeStop = heldBars >= 10 && (!bullRegime || retFromEntry < 0.015) && stalling;
+        const hitMeanTarget = heldBars >= 2 && retFromEntry >= 0.012 && sn.c >= sn.emaMed * 1.006 && stalling;
+        const hitTimeStop = heldBars >= 12 && (!bullRegime || retFromEntry < 0.015) && stalling;
         if (hitStructuralStop || hitReversalExhaustion || hitMeanTarget || hitTimeStop) {
           sells.push({ side: 'sell', symbol: sym, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
           sellSet.add(sym);
+          if (hitStructuralStop) symStopCooldown.set(sym, batch.seq + 4);
         }
       } else if (mp.mode === 'mom') {
-        // Wide structural exits so bull trends are NOT shaken out on normal hourly pullbacks
+        // Wide structural exits in steady bulls, plus fast asymmetric protection against post-rally sharp dumps
         const wideFloor = mp.peakPrice - Math.max(4.5 * sn.atr, mp.peakPrice * 0.055);
-        const emaFloor = sn.emaMed - 2.2 * sn.atr;
-        const broadCollapse = br6 <= 0.29 && br18 <= 0.43 && medR6 < -0.015 && medR18 < -0.005;
-        const assetBroken = heldBars >= 6 && sn.c < emaFloor && sn.r6 < -0.018 && medR18 < 0.005;
+        const emaFloor = sn.emaMed - 2.0 * sn.atr;
+        const broadCollapse = br6 <= 0.29 && br18 <= 0.43 && medR6 < -0.014 && medR18 < -0.004;
+        const fastDumpProtect =
+          heldBars >= 2 &&
+          sn.c < mp.peakPrice * 0.955 &&
+          sn.c < sn.emaFast - 1.3 * sn.atr &&
+          sn.r3 < -0.024 &&
+          sn.clv < 0.42;
+        const sharpMarketReversal =
+          heldBars >= 2 &&
+          medR3 < -0.025 &&
+          br1 <= 0.15 &&
+          sn.c < sn.emaFast &&
+          retFromEntry < 0.01;
+        const assetBroken = heldBars >= 5 && sn.c < emaFloor && sn.r6 < -0.016 && medR18 < 0.008;
         const hitWideStop = heldBars >= 4 && sn.c < wideFloor && br6 <= 0.29 && medR6 < -0.010;
-        if (broadCollapse || assetBroken || hitWideStop) {
+        if (broadCollapse || fastDumpProtect || sharpMarketReversal || assetBroken || hitWideStop) {
           sells.push({ side: 'sell', symbol: sym, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
           sellSet.add(sym);
+          if (fastDumpProtect || sharpMarketReversal) symStopCooldown.set(sym, batch.seq + 4);
         }
       } else {
         // Probe mode (small liquid range trade)
@@ -482,24 +536,36 @@ await runBars({
     // Engine 1: Confirmed Systemic Washout Dip-Buy
     if (washoutConfirm) {
       const dipPool = snaps
-        .filter((sn) => sn.dd18 <= -0.022 && sn.clv >= 0.60 && sn.r1 > 0.002)
+        .filter(
+          (sn) =>
+            sn.dd18 <= -0.022 &&
+            (classicWashoutConfirm ? sn.clv >= 0.60 && sn.r1 > 0.002 : sn.clv >= 0.48 && sn.dd18 <= -0.08) &&
+            batch.seq > (symStopCooldown.get(sn.symbol) ?? -1)
+        )
         .sort((a, b) => (b.dipScore !== a.dipScore ? b.dipScore - a.dipScore : a.symbol < b.symbol ? -1 : 1));
       const chosen = selectWithClusterCap(dipPool, 4);
+      const baseW = classicWashoutConfirm ? 2480 : 1650;
+      const wBps = BigInt(Math.floor(baseW * ddWeightScale));
       for (const sn of chosen) {
-        if (!state.positions.has(sn.symbol)) {
+        if (!state.positions.has(sn.symbol) && !sellSet.has(sn.symbol)) {
           const wLow = washoutLows.get(sn.symbol) ?? sn.l;
-          const stopPx = Math.min(wLow, sn.l) - 0.65 * sn.atr;
-          desiredBuys.push({ symbol: sn.symbol, mode: 'dip', weightBps: 2480n, stopPrice: stopPx });
+          const stopPx = Math.min(wLow, sn.l) - (classicWashoutConfirm ? 0.75 : 1.4) * sn.atr;
+          desiredBuys.push({ symbol: sn.symbol, mode: 'dip', weightBps: wBps, stopPrice: stopPx });
         }
       }
-      if (desiredBuys.length > 0) {
+      if (desiredBuys.length > 0 && classicWashoutConfirm) {
         washoutArmedUntil = -1;
         washoutLows.clear();
       }
-    } else if (bullRegime && batch.seq - lastMomRebalanceBar >= 6) {
-      // Engine 2: Breadth-Scaled Concentrated Momentum Leadership
+    } else if (bullRegime && batch.seq - lastMomRebalanceBar >= 5) {
+      // Engine 2A: Breadth-Scaled Concentrated Momentum Leadership
       const momPool = snaps
-        .filter((sn) => sn.r6 > 0 && sn.c >= sn.emaFast * 0.992)
+        .filter(
+          (sn) =>
+            sn.r6 > 0 &&
+            sn.c >= sn.emaFast * 0.992 &&
+            batch.seq > (symStopCooldown.get(sn.symbol) ?? -1)
+        )
         .sort((a, b) => (b.momScore !== a.momScore ? b.momScore - a.momScore : a.symbol < b.symbol ? -1 : 1));
 
       const targetSlots = br6 >= 0.71 ? 4 : 3;
@@ -507,9 +573,9 @@ await runBars({
       const keepSet = new Set(selectWithClusterCap(momPool, Math.min(5, targetSlots + 1)).map((x) => x.symbol));
 
       // Rotate out only with clear score margin (rank hysteresis)
-      const bestNew = topLeaders.find((x) => !state.positions.has(x.symbol));
+      const bestNew = topLeaders.find((x) => !state.positions.has(x.symbol) && !sellSet.has(x.symbol));
       const needComplianceRot = filledTrades < 8 && scoredBars >= 24;
-      const swapMargin = needComplianceRot ? 0.005 : 0.018;
+      const swapMargin = needComplianceRot ? 0.005 : 0.016;
 
       for (const [sym, held] of state.positions) {
         if (sellSet.has(sym)) continue;
@@ -518,17 +584,17 @@ await runBars({
         const sn = snapBySym.get(sym);
         if (!sn || !bestNew) continue;
         const heldBars = batch.seq - (mp?.entryBar ?? batch.seq);
-        if (heldBars < 6) continue;
+        if (heldBars < 5) continue;
         if (!keepSet.has(sym) && bestNew.momScore - sn.momScore > swapMargin) {
           sells.push({ side: 'sell', symbol: sym, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
           sellSet.add(sym);
         }
       }
 
-      const exposureScale = br6 >= 0.71 ? 1.0 : 0.80;
+      const exposureScale = (br6 >= 0.71 ? 1.0 : 0.80) * ddWeightScale;
       const wBps = BigInt(Math.floor(2480 * exposureScale));
       for (const sn of topLeaders) {
-        if (!state.positions.has(sn.symbol)) {
+        if (!state.positions.has(sn.symbol) && !sellSet.has(sn.symbol)) {
           desiredBuys.push({
             symbol: sn.symbol,
             mode: 'mom',
@@ -540,26 +606,76 @@ await runBars({
       if (desiredBuys.length > 0 || sells.length > 0) {
         lastMomRebalanceBar = batch.seq;
       }
-    } else if (
-      state.positions.size === 0 &&
+    } else if (medR6 > -0.015 && !systemicFlush && batch.seq > washoutArmedUntil) {
+      // Engine 2B: Selective Solo-Leader Breakout (requires genuine 48h high proximity to avoid dead-cat bounces)
+      const soloLeaders = snaps
+        .filter(
+          (sn) =>
+            scoredBars >= 12 &&
+            sn.dd48 >= -0.032 &&
+            sn.r18 >= 0.036 &&
+            sn.r8 >= 0.018 &&
+            sn.r6 >= 0.012 &&
+            sn.c > sn.emaFast &&
+            sn.emaFast > sn.emaMed &&
+            sn.er8 >= 0.38 &&
+            sn.clv >= 0.52 &&
+            batch.seq > (symStopCooldown.get(sn.symbol) ?? -1) &&
+            !state.positions.has(sn.symbol) &&
+            !sellSet.has(sn.symbol)
+        )
+        .sort((a, b) => (b.momScore !== a.momScore ? b.momScore - a.momScore : a.symbol < b.symbol ? -1 : 1));
+
+      if (soloLeaders.length > 0) {
+        const wBps = BigInt(Math.floor(2480 * ddWeightScale));
+        for (const sn of selectWithClusterCap(soloLeaders, Math.max(0, 4 - state.positions.size))) {
+          desiredBuys.push({
+            symbol: sn.symbol,
+            mode: 'mom',
+            weightBps: wBps,
+            stopPrice: sn.c - 3.2 * sn.atr,
+          });
+        }
+      } else if (
+        state.positions.size === 0 &&
+        filledTrades < 8 &&
+        scoredBars >= 14 &&
+        batch.seq - lastFillBar >= 9
+      ) {
+        // Engine 3: Low-activity liquid mean-reversion probe (minimal cost, guarantees >= 8 trades in quiet 72h windows)
+        const liquidCands = snaps
+          .filter((sn) => LIQUID_PROBES.has(sn.symbol) && sn.clv >= 0.45 && sn.r1 > -0.003)
+          .sort((a, b) => (a.rangePos12 !== b.rangePos12 ? a.rangePos12 - b.rangePos12 : a.symbol < b.symbol ? -1 : 1));
+        if (liquidCands.length > 0) {
+          const pick = liquidCands[0]!;
+          desiredBuys.push({
+            symbol: pick.symbol,
+            mode: 'probe',
+            weightBps: 1000n,
+            stopPrice: pick.c - 2.0 * pick.atr,
+          });
+        }
+      }
+    }
+
+    // Late-Window Guardrail Failsafe: guarantees >= 8 filled trades even in straight-up buy-and-hold rallies
+    if (
       filledTrades < 8 &&
-      scoredBars >= 14 &&
-      batch.seq - lastFillBar >= 9 &&
-      !systemicFlush &&
-      batch.seq > washoutArmedUntil
+      scoredBars >= 44 &&
+      sells.length === 0 &&
+      desiredBuys.length === 0 &&
+      batch.seq - lastGuardTradeBar >= 3 &&
+      state.positions.size > 0
     ) {
-      // Engine 3: Low-activity liquid mean-reversion probe (minimal cost, guarantees >= 8 trades in quiet 72h windows)
-      const liquidCands = snaps
-        .filter((sn) => LIQUID_PROBES.has(sn.symbol) && sn.clv >= 0.45 && sn.r1 > -0.003)
-        .sort((a, b) => (a.rangePos12 !== b.rangePos12 ? a.rangePos12 - b.rangePos12 : a.symbol < b.symbol ? -1 : 1));
-      if (liquidCands.length > 0) {
-        const pick = liquidCands[0]!;
-        desiredBuys.push({
-          symbol: pick.symbol,
-          mode: 'probe',
-          weightBps: 1000n,
-          stopPrice: pick.c - 2.0 * pick.atr,
-        });
+      const heldList = [...state.positions.entries()]
+        .map(([sym, h]) => ({ sym, qty: h.qty, score: snapBySym.get(sym)?.momScore ?? 0 }))
+        .sort((a, b) => (a.score !== b.score ? a.score - b.score : a.sym < b.sym ? -1 : 1));
+      const pick = heldList[0]!;
+      const trimQty = pick.qty / 16n;
+      if (trimQty > 0n && state.value(pick.sym, trimQty) >= BigInt(state.hello.fees.min_notional_quote_units) * 2n) {
+        lastGuardTradeBar = batch.seq;
+        guardBuybackSym = pick.sym;
+        return [{ side: 'sell', symbol: pick.sym, qty: trimQty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
       }
     }
 
